@@ -1,0 +1,15 @@
+- name: Ensure the app user exists
+  ansible.builtin.user:
+    name: app
+    home: /opt/app
+    shell: /bin/sh
+    create_home: true
+    system: true
+
+- name: Drop an app-managed stamp
+  ansible.builtin.copy:
+    content: "managed by ansible-roller\n"
+    dest: /opt/app/.managed
+    owner: app
+    group: app
+    mode: '0644'

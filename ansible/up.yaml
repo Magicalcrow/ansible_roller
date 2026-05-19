@@ -1,0 +1,101 @@
+- name: Bootstrap and start ansible-roller
+  hosts: localhost
+  connection: local
+  gather_facts: false
+  vars:
+    secrets_dir: "{{ playbook_dir }}/../.ansible/secrets"
+    fernet: "{{ secrets_dir }}/fernet.key"
+    targets:
+      - target-web
+      - target-app
+    target_roles:
+      - { name: base, depends_on: [] }
+      - { name: webserver, depends_on: [base] }
+      - { name: app, depends_on: [base] }
+  tasks:
+    - name: Ensure per-target secrets directories exist
+      ansible.builtin.file:
+        path: "{{ secrets_dir }}/{{ item }}"
+        state: directory
+        mode: "0700"
+      loop: "{{ targets }}"
+
+    - name: Generate a dedicated SSH keypair per target
+      ansible.builtin.command: ssh-keygen -t ed25519 -N "" -C "ansible-roller@{{ item }}" -f "{{ secrets_dir }}/{{ item }}/id_ed25519"
+      args:
+        creates: "{{ secrets_dir }}/{{ item }}/id_ed25519"
+      loop: "{{ targets }}"
+
+    - name: Mirror each target's public key as its authorized_keys
+      ansible.builtin.copy:
+        src: "{{ secrets_dir }}/{{ item }}/id_ed25519.pub"
+        dest: "{{ secrets_dir }}/{{ item }}/authorized_keys"
+        mode: "0600"
+      loop: "{{ targets }}"
+
+    - name: Generate Fernet key (encrypts target SSH keys at rest in the API)
+      ansible.builtin.shell:
+        cmd: |
+          set -o pipefail
+          umask 077
+          openssl rand 32 | base64 | tr -d '\n' | tr '+/' '-_' > {{ fernet }}
+        executable: /bin/bash
+        creates: "{{ fernet }}"
+
+    - name: Materialise .env (first time only — secrets only generated once)
+      vars:
+        admin_pass: "{{ lookup('password', '/dev/null length=24 chars=ascii_letters,digits') }}"
+        postgres_pass: "{{ lookup('password', '/dev/null length=24 chars=ascii_letters,digits') }}"
+        jwt_secret: "{{ lookup('pipe', 'openssl rand -hex 32') }}"
+        fernet_key: "{{ lookup('file', fernet) | trim }}"
+        admin_user: admin
+      ansible.builtin.template:
+        src: env.j2
+        dest: "{{ roller_env_file }}"
+        mode: "0600"
+        force: false
+
+    - name: Detect Docker Compose CLI
+      ansible.builtin.command: docker compose version
+      register: dc_v2
+      failed_when: false
+      changed_when: false
+
+    - name: Build images and start the stack
+      ansible.builtin.command: >-
+        {{ 'docker compose' if dc_v2.rc == 0 else 'docker-compose' }}
+        --project-directory {{ playbook_dir }}/.. up -d --build
+      register: compose_up
+      changed_when: >-
+        'Created' in compose_up.stderr
+        or 'Started' in compose_up.stderr
+        or 'Recreated' in compose_up.stderr
+
+    - name: Wait for the API to come up
+      ansible.builtin.include_role: { name: roller_api, tasks_from: wait_ready }
+
+    - name: Log in as admin
+      ansible.builtin.include_role: { name: roller_api, tasks_from: login }
+
+    - name: Seed targets via the API with their dedicated SSH key
+      ansible.builtin.include_role: { name: roller_api, tasks_from: request }
+      vars:
+        roller_api_method: PUT
+        roller_api_path: /targets
+        roller_api_body:
+          name: "{{ item }}"
+          hostname: "{{ item }}"
+          username: ansible
+          ssh_private_key: "{{ lookup('file', secrets_dir + '/' + item + '/id_ed25519', rstrip=False) }}"
+      loop: "{{ targets }}"
+
+    - name: Seed roles via the API (tasks_yaml read from disk)
+      ansible.builtin.include_role: { name: roller_api, tasks_from: request }
+      vars:
+        roller_api_method: PUT
+        roller_api_path: /roles
+        roller_api_body:
+          name: "{{ item.name }}"
+          tasks_yaml: "{{ lookup('file', playbook_dir + '/roles/' + item.name + '/tasks/main.yaml') }}"
+          depends_on: "{{ item.depends_on }}"
+      loop: "{{ target_roles }}"

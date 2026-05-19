@@ -1,0 +1,56 @@
+networks:
+  backend: { name: roller_backend }
+  targets: { name: roller_targets }
+
+volumes:
+  db-data: { name: roller_db_data }
+
+x-target-base: &target-base
+  build: { context: ., dockerfile: docker/target.Dockerfile }
+  restart: unless-stopped
+  networks: [targets]
+
+services:
+  db:
+    image: postgres:16-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:?}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?}
+      POSTGRES_DB: ${POSTGRES_DB:?}
+    volumes:
+      - db-data:/var/lib/postgresql/data
+    networks: [backend]
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U $${POSTGRES_USER} -d $${POSTGRES_DB}"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+      start_period: 10s
+
+  api:
+    build: { context: ., dockerfile: docker/api.Dockerfile }
+    restart: unless-stopped
+    depends_on:
+      db: { condition: service_healthy }
+    environment:
+      DATABASE_URL: postgresql+asyncpg://${POSTGRES_USER}:${POSTGRES_PASSWORD}@db:5432/${POSTGRES_DB}
+      ROLLER_ADMIN_USERNAME: ${ROLLER_ADMIN_USERNAME:?}
+      ROLLER_ADMIN_PASSWORD: ${ROLLER_ADMIN_PASSWORD:?}
+      ROLLER_JWT_SECRET: ${ROLLER_JWT_SECRET:?}
+      ROLLER_FERNET_KEY: ${ROLLER_FERNET_KEY:?}
+    networks: [backend, targets]
+    ports:
+      - "127.0.0.1:8000:8000"
+
+  target-web:
+    <<: *target-base
+    hostname: target-web
+    volumes:
+      - ./.ansible/secrets/target-web:/secrets:ro
+
+  target-app:
+    <<: *target-base
+    hostname: target-app
+    volumes:
+      - ./.ansible/secrets/target-app:/secrets:ro

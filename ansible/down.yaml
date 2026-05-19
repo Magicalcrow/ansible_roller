@@ -1,0 +1,34 @@
+- name: Tear down ansible-roller
+  hosts: localhost
+  connection: local
+  gather_facts: false
+  vars:
+    env_file: "{{ playbook_dir }}/../.env"
+  tasks:
+    - name: Check whether .env exists (compose needs it to interpolate)
+      ansible.builtin.stat:
+        path: "{{ env_file }}"
+      register: env_stat
+
+    - name: Stop the running stack
+      when: env_stat.stat.exists
+      block:
+        - name: Detect Docker Compose CLI
+          ansible.builtin.command: docker compose version
+          register: dc_v2
+          failed_when: false
+          changed_when: false
+
+        - name: Stop compose stack and remove volumes
+          ansible.builtin.command: >-
+            {{ 'docker compose' if dc_v2.rc == 0 else 'docker-compose' }}
+            --project-directory {{ playbook_dir }}/.. down -v
+          register: compose_down
+          changed_when: >-
+            'Stopped' in compose_down.stderr
+            or 'Removed' in compose_down.stderr
+
+    - name: Remove .env
+      ansible.builtin.file:
+        path: "{{ env_file }}"
+        state: absent

@@ -1,0 +1,107 @@
+- name: Ansible-roller smoke test
+  hosts: localhost
+  connection: local
+  gather_facts: false
+  tasks:
+    - name: Verify the API is live (fail fast if not)
+      ansible.builtin.include_role: { name: roller_api, tasks_from: request }
+      vars:
+        roller_api_method: GET
+        roller_api_path: /hc
+        roller_api_no_auth: true
+
+    - name: Log in as admin
+      ansible.builtin.include_role: { name: roller_api, tasks_from: login }
+
+    - name: GET /targets
+      ansible.builtin.include_role: { name: roller_api, tasks_from: request }
+      vars: { roller_api_method: GET, roller_api_path: /targets }
+    - name: Seeded targets are present
+      ansible.builtin.assert:
+        that: (roller_api_response.json | map(attribute='name') | sort) == ['target-app', 'target-web']
+
+    - name: GET /roles
+      ansible.builtin.include_role: { name: roller_api, tasks_from: request }
+      vars: { roller_api_method: GET, roller_api_path: /roles }
+    - name: Roles carry the expected dependency graph
+      ansible.builtin.assert:
+        that:
+          - (roller_api_response.json | selectattr('name','equalto','base') | first).depends_on == []
+          - (roller_api_response.json | selectattr('name','equalto','webserver') | first).depends_on == ['base']
+
+    - name: Trigger a run — base on target-web
+      ansible.builtin.include_role: { name: roller_api, tasks_from: request }
+      vars:
+        roller_api_method: POST
+        roller_api_path: /run
+        roller_api_body: { target_name: target-web, role_name: base }
+        roller_api_status_code: 202
+    - name: Capture run id
+      ansible.builtin.set_fact:
+        base_run_id: "{{ roller_api_response.json.id }}"
+
+    - name: Wait for the run to finish
+      ansible.builtin.include_role: { name: roller_api, tasks_from: wait_for_run }
+      vars: { roller_api_run_id: "{{ base_run_id }}" }
+    - name: Run completed successfully
+      ansible.builtin.assert:
+        that: roller_api_run_status == 'successful'
+
+    - name: Detect docker compose CLI
+      ansible.builtin.command: docker compose version
+      register: dc_v2
+      failed_when: false
+      changed_when: false
+    - name: Choose compose invocation
+      ansible.builtin.set_fact:
+        compose: "{{ 'docker compose' if dc_v2.rc == 0 else 'docker-compose' }}"
+
+    - name: Target-web carries the motd written by the base role
+      ansible.builtin.command: "{{ compose }} exec -T target-web cat /etc/motd"
+      register: motd
+      changed_when: false
+      failed_when: "'Managed by ansible-roller' not in motd.stdout"
+
+    - name: GET /logs for the run
+      ansible.builtin.include_role: { name: roller_api, tasks_from: request }
+      vars:
+        roller_api_method: GET
+        roller_api_path: "/logs?run_id={{ base_run_id }}"
+    - name: /logs returned non-empty output
+      ansible.builtin.assert:
+        that: (roller_api_response.json | length) > 0
+
+    - name: Unauthenticated request is rejected (401)
+      ansible.builtin.include_role: { name: roller_api, tasks_from: request }
+      vars:
+        roller_api_method: GET
+        roller_api_path: /targets
+        roller_api_no_auth: true
+        roller_api_status_code: 401
+
+    - name: Hold the target lock with a slower role
+      ansible.builtin.include_role: { name: roller_api, tasks_from: request }
+      vars:
+        roller_api_method: POST
+        roller_api_path: /run
+        roller_api_body: { target_name: target-web, role_name: webserver }
+        roller_api_status_code: 202
+    - name: Capture busy run id
+      ansible.builtin.set_fact:
+        busy_run_id: "{{ roller_api_response.json.id }}"
+
+    - name: Second /run on a busy target returns 409
+      ansible.builtin.include_role: { name: roller_api, tasks_from: request }
+      vars:
+        roller_api_method: POST
+        roller_api_path: /run
+        roller_api_body: { target_name: target-web, role_name: base }
+        roller_api_status_code: 409
+
+    - name: Drain the in-flight run before exit
+      ansible.builtin.include_role: { name: roller_api, tasks_from: wait_for_run }
+      vars: { roller_api_run_id: "{{ busy_run_id }}" }
+
+    - name: Smoke test passed
+      ansible.builtin.debug:
+        msg: smoke test passed

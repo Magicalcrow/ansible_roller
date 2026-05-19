@@ -1,0 +1,13 @@
+- name: "Poll until terminal: run {{ roller_api_run_id }}"
+  ansible.builtin.uri:
+    url: "{{ roller_api_base }}/status/{{ roller_api_run_id }}"
+    headers: "{{ roller_api_auth_h }}"
+  register: roller_api__status
+  until: roller_api__status.json.status in ['successful', 'failed']
+  retries: "{{ roller_api_retries | default(30) }}"
+  delay: "{{ roller_api_delay | default(2) }}"
+  changed_when: false
+
+- name: Expose the terminal status on the play
+  ansible.builtin.set_fact:
+    roller_api_run_status: "{{ roller_api__status.json.status }}"

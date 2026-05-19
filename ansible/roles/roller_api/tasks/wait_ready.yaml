@@ -1,0 +1,8 @@
+- name: Wait for the Roller API to come up
+  ansible.builtin.uri:
+    url: "{{ roller_api_base }}/hc"
+  register: roller_api__hz
+  until: roller_api__hz.status == 200
+  retries: 30
+  delay: 2
+  changed_when: false
